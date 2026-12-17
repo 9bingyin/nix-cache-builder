@@ -14,22 +14,26 @@ evaluate_host() {
     --apply 'f: f { flakePath = builtins.getEnv "FLAKE_PATH"; }'
 }
 
-evaluate_hosts() {
-  local hosts_json="$1"
-  local eval_system="$2"
-  local allow_ifd="$3"
-  local -a args=(nix eval --impure --json)
-
-  resolve_flake_path
-  export HOSTS_JSON="$hosts_json"
-  if [[ -n "$eval_system" ]]; then
-    args+=(--option eval-system "$eval_system")
+fast_eval() (
+  local output="$1" expr="$2" system="${3:-}" SECONDS=0
+  local -a args=(eval --impure --json --expr "$expr")
+  local -a iets_args=("${args[@]}")
+  cd "$script_dir" || exit 1
+  # iets 不支持 eval-system；禁止它自动把 system 参数转交给原版 Nix。
+  if [[ -n "$system" ]]; then
+    local -a no_ifd=(--option allow-import-from-derivation false)
+    iets_args+=("${no_ifd[@]}" --option system "$system")
+    args+=("${no_ifd[@]}" --option eval-system "$system")
   fi
-  args+=(--option allow-import-from-derivation "$allow_ifd")
-  args+=(--file "$script_dir/evaluate-hosts.nix")
-  args+=(--apply 'f: f { flakePath = builtins.getEnv "FLAKE_PATH"; }')
-  "${args[@]}"
-}
+  if command -v iets > /dev/null; then
+    if IETS_NIX_FALLBACK=never iets nix "${iets_args[@]}" > "$output"; then
+      echo "iets: ${system:-discovery} evaluated in ${SECONDS}s" >&2
+      return 0
+    fi
+    echo "::warning::iets failed for ${system:-discovery}; retrying with Nix." >&2
+  fi
+  nix "${args[@]}" > "$output"
+)
 
 write_metadata_files() {
   local evaluated_path="$1"
@@ -45,13 +49,15 @@ write_metadata_files() {
 
 case "${1:-}" in
   discover)
-    export FLAKE_PATH FLAKE_REV
-    FLAKE_PATH="$(cd "${FLAKE_PATH:?FLAKE_PATH is required}" && pwd -P)"
+    resolve_flake_path
+    export FLAKE_REV
     FLAKE_REV="$(git -C "$FLAKE_PATH" rev-parse HEAD)"
     output="$(mktemp)"
     trap 'rm -f "$output"' EXIT
-    nix eval --impure --json --file "$script_dir/discover-hosts.nix" \
-      --apply 'f: f { flakePath = builtins.getEnv "FLAKE_PATH"; flakeRev = builtins.getEnv "FLAKE_REV"; }' > "$output"
+    fast_eval "$output" 'import ./discover-hosts.nix {
+      flakePath = builtins.getEnv "FLAKE_PATH";
+      flakeRev = builtins.getEnv "FLAKE_REV";
+    }'
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
       printf 'matrix=%s\n' "$(jq -c .matrix "$output")" >> "$GITHUB_OUTPUT"
     fi
@@ -61,6 +67,7 @@ case "${1:-}" in
     jq . "$output"
     ;;
   evaluate-fast)
+    resolve_flake_path
     : "${HOST_MATRIX_JSON:?HOST_MATRIX_JSON is required}" "${HOST_METADATA_DIR:?HOST_METADATA_DIR is required}"
     jq -e '
       (.include | type == "array" and length > 0)
@@ -80,14 +87,13 @@ case "${1:-}" in
     while IFS= read -r hosts_json; do
       expected_system="$(jq -er '.[0].expectedSystem' <<< "$hosts_json")"
       host_count="$(jq -er 'length' <<< "$hosts_json")"
-      if evaluate_hosts "$hosts_json" "$expected_system" false \
-        > "$temp_dir/evaluated.json" 2> "$temp_dir/evaluation-error"; then
+      if HOSTS_JSON="$hosts_json" fast_eval "$temp_dir/evaluated.json" \
+        'import ./evaluate-hosts.nix { flakePath = builtins.getEnv "FLAKE_PATH"; }' "$expected_system"; then
         write_metadata_files "$temp_dir/evaluated.json" "$HOST_METADATA_DIR"
         metadata_count=$((metadata_count + host_count))
         jq -cn --arg system "$expected_system" --argjson hosts "$host_count" \
           '{system:$system, route:"Ubuntu fast eval", hosts:$hosts}' >> "$temp_dir/routes.jsonl"
       else
-        cat "$temp_dir/evaluation-error" >&2
         printf '::warning::Fast evaluation failed for %s; using native fallback.\n' "$expected_system" >&2
         jq -cn --arg system "$expected_system" --argjson hosts "$host_count" \
           '{system:$system, route:"Native fallback", hosts:$hosts}' >> "$temp_dir/routes.jsonl"
@@ -140,7 +146,10 @@ case "${1:-}" in
     : "${HOSTS_JSON:?HOSTS_JSON is required}" "${HOST_METADATA_DIR:?HOST_METADATA_DIR is required}"
     output="$(mktemp)"
     trap 'rm -f "$output"' EXIT
-    evaluate_hosts "$HOSTS_JSON" "" true > "$output"
+    resolve_flake_path
+    nix eval --impure --json --option allow-import-from-derivation true \
+      --file "$script_dir/evaluate-hosts.nix" \
+      --apply 'f: f { flakePath = builtins.getEnv "FLAKE_PATH"; }' > "$output"
     write_metadata_files "$output" "$HOST_METADATA_DIR"
     jq . "$output"
     ;;

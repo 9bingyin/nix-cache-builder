@@ -159,6 +159,7 @@ let
         // {
           hosts = [ "workstation" ];
           systemOverrides.workstation = "unknown";
+          runnerOverrides.workstation = "custom";
         }
       )
     );

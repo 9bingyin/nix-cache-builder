@@ -1,4 +1,4 @@
-name: Host Binary Cache
+name: Cache Build
 
 on:
   repository_dispatch:
@@ -43,23 +43,26 @@ env:
   NIKS3_SERVER: https://niks3.bingyin.org
 
 jobs:
-  discover-hosts:
+  discover:
+    name: Discover
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
       fallbackMatrix: ${{ steps.evaluate.outputs.fallbackMatrix }}
       fallbackRequired: ${{ steps.evaluate.outputs.fallbackRequired }}
     steps:
-      - name: Validate configuration repository
+      - name: Validate
         run: |
           if [[ ! "$FLAKE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
             echo "::error::请填写 repository（owner/repo）；自动触发需设置仓库变量 FLAKE_REPOSITORY。"
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - name: Builder Checkout
+        uses: actions/checkout@v7
 
-      - uses: actions/checkout@v7
+      - name: Config Checkout
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.FLAKE_REPOSITORY }}
           ref: ${{ env.FLAKE_REF }}
@@ -67,7 +70,8 @@ jobs:
           persist-credentials: false
           path: ${{ env.FLAKE_PATH }}
 
-      - uses: cachix/install-nix-action@v31
+      - name: Nix Install
+        uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.FLAKE_REPO_TOKEN }}
           extra_nix_config: |
@@ -75,25 +79,24 @@ jobs:
             extra-trusted-public-keys = ${{ env.CACHE_TRUSTED_PUBLIC_KEYS }} niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
 
       - id: discover
-        name: Discover configuration names and target runners
+        name: Discover
         env:
           HOSTS: ${{ inputs.hosts }}
           HOST_SYSTEM_OVERRIDES: ${{ vars.HOST_SYSTEM_OVERRIDES }}
           HOST_RUNNER_OVERRIDES: ${{ vars.HOST_RUNNER_OVERRIDES }}
           AARCH64_DARWIN_RUNNER: ${{ vars.AARCH64_DARWIN_RUNNER }}
-          X86_64_DARWIN_RUNNER: ${{ vars.X86_64_DARWIN_RUNNER }}
           X86_64_LINUX_RUNNER: ${{ vars.X86_64_LINUX_RUNNER }}
           AARCH64_LINUX_RUNNER: ${{ vars.AARCH64_LINUX_RUNNER }}
-        run: ./scripts/ci.sh discover
+        run: nix shell .#iets -c ./scripts/ci.sh discover
 
       - id: evaluate
-        name: Evaluate without IFD on Ubuntu
+        name: Evaluate
         env:
           HOST_MATRIX_JSON: ${{ steps.discover.outputs.matrix }}
           HOST_METADATA_DIR: ${{ runner.temp }}/host-metadata
-        run: ./scripts/ci.sh evaluate-fast
+        run: nix shell .#iets -c ./scripts/ci.sh evaluate-fast
 
-      - name: Upload fast evaluation metadata
+      - name: Upload
         if: steps.evaluate.outputs.metadataCount != '0'
         uses: actions/upload-artifact@v7
         with:
@@ -102,22 +105,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  evaluate-hosts:
-    needs: discover-hosts
-    if: needs.discover-hosts.outputs.fallbackRequired == 'true'
+  fallback:
+    needs: discover
+    if: needs.discover.outputs.fallbackRequired == 'true'
     permissions:
       contents: read
       id-token: write
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix: ${{ fromJSON(needs.discover-hosts.outputs.fallbackMatrix) }}
-    name: Evaluate fallback ${{ matrix.expectedSystem }} (${{ matrix.runner }})
+      matrix: ${{ fromJSON(needs.discover.outputs.fallbackMatrix) }}
+    name: Fallback (${{ matrix.expectedSystem }}, ${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Builder Checkout
+        uses: actions/checkout@v7
 
-      - uses: actions/checkout@v7
+      - name: Config Checkout
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.FLAKE_REPOSITORY }}
           token: ${{ secrets.FLAKE_REPO_TOKEN }}
@@ -125,27 +130,28 @@ jobs:
           path: ${{ env.FLAKE_PATH }}
           ref: ${{ matrix.flakeRev }}
 
-      - uses: cachix/install-nix-action@v31
+      - name: Nix Install
+        uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.FLAKE_REPO_TOKEN }}
           extra_nix_config: |
             extra-substituters = ${{ env.CACHE_URLS }} https://cache.numtide.com?priority=41
             extra-trusted-public-keys = ${{ env.CACHE_TRUSTED_PUBLIC_KEYS }} niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
 
-      # 固定到包含 niks3 1.10.1 的 action main 提交。
-      - uses: Mic92/niks3-action@efcadabf5dd420389f81d10d470e60dbc4571a67
+      - name: niks3
+        uses: Mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2 # v1.12.0
         with:
           server-url: ${{ env.NIKS3_SERVER }}
           substituter: ${{ env.CACHE_URLS }}
           drain-timeout: "3600"
 
-      - name: Evaluate derivations on native runner
+      - name: Evaluate
         env:
           HOSTS_JSON: ${{ toJSON(matrix.hosts) }}
           HOST_METADATA_DIR: ${{ runner.temp }}/host-metadata
         run: ./scripts/ci.sh evaluate-group
 
-      - name: Upload fallback evaluation metadata
+      - name: Upload
         uses: actions/upload-artifact@v7
         with:
           name: evaluated-host-fallback-${{ matrix.groupId }}
@@ -153,53 +159,59 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  plan-hosts:
+  plan:
+    name: Plan
     needs:
-      - discover-hosts
-      - evaluate-hosts
+      - discover
+      - fallback
     if: >-
       ${{
         always()
-        && needs.discover-hosts.result == 'success'
-        && (needs.evaluate-hosts.result == 'success' || needs.evaluate-hosts.result == 'skipped')
+        && needs.discover.result == 'success'
+        && (needs.fallback.result == 'success' || needs.fallback.result == 'skipped')
       }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Builder Checkout
+        uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
+      - name: Download
+        uses: actions/download-artifact@v8
         with:
           pattern: evaluated-host-*
           path: ${{ runner.temp }}/host-metadata
           merge-multiple: true
 
-      - uses: cachix/install-nix-action@v31
+      - name: Nix Install
+        uses: cachix/install-nix-action@v32
 
       - id: plan
-        name: Deduplicate evaluated derivations
+        name: Deduplicate
         env:
           HOST_METADATA_DIR: ${{ runner.temp }}/host-metadata
-          EXPECTED_MATRIX_JSON: ${{ needs.discover-hosts.outputs.matrix }}
+          EXPECTED_MATRIX_JSON: ${{ needs.discover.outputs.matrix }}
         run: ./scripts/ci.sh plan
 
-  build-hosts:
-    needs: plan-hosts
-    if: ${{ !cancelled() && needs.plan-hosts.result == 'success' }}
+  build:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     permissions:
       contents: read
       id-token: write
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix: ${{ fromJSON(needs.plan-hosts.outputs.matrix) }}
-    name: Build ${{ matrix.root }}.${{ matrix.host }} (${{ matrix.expectedSystem }})
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Build (${{ matrix.root }}.${{ matrix.host }}, ${{ matrix.expectedSystem }})
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Builder Checkout
+        uses: actions/checkout@v7
 
-      - uses: actions/checkout@v7
+      - name: Config Checkout
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.FLAKE_REPOSITORY }}
           token: ${{ secrets.FLAKE_REPO_TOKEN }}
@@ -207,28 +219,28 @@ jobs:
           path: ${{ env.FLAKE_PATH }}
           ref: ${{ matrix.flakeRev }}
 
-      - uses: cachix/install-nix-action@v31
+      - name: Nix Install
+        uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.FLAKE_REPO_TOKEN }}
           extra_nix_config: |
             extra-substituters = ${{ env.CACHE_URLS }} https://cache.numtide.com?priority=41
             extra-trusted-public-keys = ${{ env.CACHE_TRUSTED_PUBLIC_KEYS }} niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
 
-      # 固定到包含 niks3 1.10.1 的 action main 提交。
-      - name: Configure automatic cache uploads
-        uses: Mic92/niks3-action@efcadabf5dd420389f81d10d470e60dbc4571a67
+      - name: niks3
+        uses: Mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2 # v1.12.0
         with:
           server-url: ${{ env.NIKS3_SERVER }}
           substituter: ${{ env.CACHE_URLS }}
           drain-timeout: "3600"
 
       - id: host
-        name: Verify native derivation and read cache settings
+        name: Verify
         env:
           HOST_JSON: ${{ toJSON(matrix) }}
         run: ./scripts/ci.sh prepare
 
-      - name: Build verified derivation and queue toplevel closure
+      - name: Build
         env:
           DRV_PATH: ${{ steps.host.outputs.drvPath }}
           EXTRA_SUBSTITUTERS: ${{ env.CACHE_URLS }} ${{ steps.host.outputs.extraSubstituters }}

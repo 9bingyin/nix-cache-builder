@@ -23,11 +23,9 @@ let
   };
   defaultRunners = {
     aarch64-darwin = lib.envOr "AARCH64_DARWIN_RUNNER" "macos-15";
-    x86_64-darwin = lib.envOr "X86_64_DARWIN_RUNNER" "macos-15-intel";
     x86_64-linux = lib.envOr "X86_64_LINUX_RUNNER" "ubuntu-24.04";
     aarch64-linux = lib.envOr "AARCH64_LINUX_RUNNER" "ubuntu-24.04-arm";
-  }
-  // runners;
+  };
   matches = entry: name: name == entry.host || name == "${entry.root}.${entry.host}";
   candidates =
     concatMap
@@ -55,11 +53,13 @@ let
     entry:
     let
       key = "${entry.root}.${entry.host}";
+      system = entry.expectedSystem;
       runner =
-        runnerOverrides.${key} or (runnerOverrides.${entry.host} or (defaultRunners.${entry.expectedSystem}
-          or (throw "Unsupported system ${entry.expectedSystem} for ${key}")
-        )
-        );
+        if !(defaultRunners ? ${system}) then
+          throw "Unsupported system ${system} for ${key}"
+        else
+          runnerOverrides.${key} or runnerOverrides.${entry.host} or runners.${system}
+            or defaultRunners.${system};
     in
     entry
     // {

@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 export FLAKE_PATH="$tmp/flake" RUNNER_TEMP="$tmp"
 export HOSTS='' HOST_SYSTEM_OVERRIDES='' HOST_RUNNER_OVERRIDES=''
 export IFD_TEST_NONCE="$$"
-export AARCH64_DARWIN_RUNNER='' X86_64_DARWIN_RUNNER='' X86_64_LINUX_RUNNER='' AARCH64_LINUX_RUNNER=''
+export AARCH64_DARWIN_RUNNER='' X86_64_LINUX_RUNNER='' AARCH64_LINUX_RUNNER=''
 export GITHUB_OUTPUT="$tmp/output" GITHUB_STEP_SUMMARY="$tmp/summary"
 # 最小本地测试使用系统 shell，不下载 nixpkgs 或 Bun。
 export NIX_CONFIG="experimental-features = nix-command flakes
@@ -77,7 +77,8 @@ HOST_SYSTEM_OVERRIDES="$(jq -cn --arg system "$current_system" \
 export HOST_SYSTEM_OVERRIDES
 
 nix eval --json --file "$repo/tests/ci.nix" | jq -e '. == true'
-HOSTS='native,default,z-alias' "$repo/scripts/ci.sh" discover > "$tmp/discovered.json"
+HOSTS='native,default,z-alias' "$repo/scripts/ci.sh" discover > "$tmp/discovered.json" 2> "$tmp/discover.log"
+grep -q 'iets: discovery evaluated' "$tmp/discover.log"
 jq -e '.matrix.include | length == 3' "$tmp/discovered.json"
 jq -e 'all(.matrix.include[]; (.artifactId | test("^[0-9a-f]{16}$")))' "$tmp/discovered.json"
 grep -q 'Ubuntu evaluates each target system without IFD first' "$GITHUB_STEP_SUMMARY"
@@ -99,6 +100,21 @@ EXPECTED_MATRIX_JSON="$(jq -c .matrix "$tmp/discovered.json")" \
   HOST_METADATA_DIR="$metadata_dir" "$repo/scripts/ci.sh" plan > "$tmp/planned.json"
 jq -e '(.matrix.include | length) == 1 and (.aliases | length) == 2' "$tmp/planned.json"
 grep -q 'default → darwinConfigurations.native' "$GITHUB_STEP_SUMMARY"
+
+target=x86_64-linux
+if [[ "$current_system" == "$target" ]]; then
+  target=aarch64-darwin
+fi
+cross_matrix="$(jq -c --arg target "$target" '{include: [.matrix.include[0] | .expectedSystem = $target]}' "$tmp/discovered.json")"
+HOST_MATRIX_JSON="$cross_matrix" HOST_METADATA_DIR="$tmp/cross" \
+  "$repo/scripts/ci.sh" evaluate-fast > /dev/null 2> "$tmp/cross.log"
+grep -q "iets: $target evaluated" "$tmp/cross.log"
+# 模拟 iets 输出不完整的 JSON 后失败，原版 Nix 必须按同一目标系统重新求值。
+printf '#!/bin/sh\necho partial\nexit 1\n' > "$tmp/iets"
+chmod +x "$tmp/iets"
+PATH="$tmp:$PATH" HOST_MATRIX_JSON="$cross_matrix" HOST_METADATA_DIR="$tmp/retried" \
+  "$repo/scripts/ci.sh" evaluate-fast > /dev/null
+diff -r "$tmp/cross" "$tmp/retried"
 
 HOSTS='native,ifd' HOST_RUNNER_OVERRIDES='{"ifd":"custom-native"}' \
   "$repo/scripts/ci.sh" discover > "$tmp/ifd-discovered.json"
